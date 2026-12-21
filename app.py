@@ -238,42 +238,67 @@ def formatar_diarias_fracao(dias):
 
 
 # --- FUNÇÕES DE GERAÇÃO DE PDF ---
-def preparar_proposta_pdf():
-    pdf = FPDF()
+class PropostaPDF(FPDF):
+    """Aplique a identidade visual e respeite a área útil em todas as páginas."""
+
+    def __init__(self, data_orcamento):
+        super().__init__(orientation="P", unit="mm", format="A4")
+        self.data_orcamento = data_orcamento
+        self.fonte_proposta = "Arial"
+        self.tem_fundo = os.path.exists("fundo_relatorio.png")
+        self.set_margins(left=20, top=72, right=20)
+        # O rodapé da arte é alto: não permita texto abaixo de ~232 mm.
+        self.set_auto_page_break(auto=True, margin=65)
+        if os.path.exists("DejaVuSans.ttf") and os.path.exists("DejaVuSans-Bold.ttf"):
+            self.add_font("DejaVu", "", "DejaVuSans.ttf")
+            self.add_font("DejaVu", "B", "DejaVuSans-Bold.ttf")
+            self.fonte_proposta = "DejaVu"
+
+    def header(self):
+        # Repita a arte original, com seu cabeçalho e rodapé, inclusive nas continuações.
+        if self.tem_fundo:
+            self.image("fundo_relatorio.png", x=0, y=0, w=self.w, h=self.h)
+        self.set_y(52)
+        self.set_x(self.l_margin)
+        self.set_font(self.fonte_proposta, "B", 13)
+        self.set_text_color(255, 255, 255) if self.tem_fundo else self.set_text_color(42, 58, 96)
+        self.cell(0, 10, f"Data: {self.data_orcamento}", align="R",
+                  new_x="LMARGIN", new_y="NEXT")
+        self.set_text_color(0, 0, 0)
+        self.set_y(72)
+        self.set_x(self.l_margin)
+        if self.page_no() > 1:
+            self.set_font(self.fonte_proposta, "B", 10.5)
+            self.cell(0, 6, "Continuação do orçamento", new_x="LMARGIN", new_y="NEXT")
+            self.ln(2)
+
+
+def preparar_proposta_pdf(data_orcamento=""):
+    pdf = PropostaPDF(data_orcamento)
     pdf.add_page()
-    if os.path.exists("fundo_relatorio.png"):
-        pdf.image("fundo_relatorio.png", x=0, y=0, w=210, h=297)
-    try:
-        pdf.add_font('DejaVu', '', 'DejaVuSans.ttf', uni=True)
-        pdf.add_font('DejaVu', 'B', 'DejaVuSans-Bold.ttf', uni=True)
-        font_family = 'DejaVu'
-    except RuntimeError:
-        font_family = 'Arial'
-    return pdf, font_family
+    return pdf, pdf.fonte_proposta
+
 
 def gerar_proposta_pdf(dados):
-    pdf, font_family = preparar_proposta_pdf()
-    pdf.set_y(52)
-    pdf.set_right_margin(20)
-    pdf.set_font(font_family, 'B', 14) 
-    pdf.set_text_color(255, 255, 255) 
-    pdf.cell(w=0, h=10, txt=f"Data: {dados.get('data_orcamento', '')}", border=0, ln=1, align='R')
-    pdf.set_text_color(0, 0, 0) 
-    pdf.set_left_margin(20)
-    pdf.set_y(80) 
-    
-    def add_info_line(label, value):
-        pdf.set_font(font_family, 'B', 12)
-        pdf.cell(55, 8, label, 0, 0)
-        pdf.set_font(font_family, '', 12)
-        pdf.cell(0, 8, value, 0, 1)
+    pdf, font_family = preparar_proposta_pdf(dados.get("data_orcamento", ""))
 
-    add_info_line("Tutor(a):", dados['nome_dono'])
-    add_info_line("Dog(s):", dados['nomes_caes'])
+    def add_info_line(label, value, destaque=False):
+        # Reserva espaço para o rótulo e permite quebra de linha no valor.
+        altura = 6
+        if pdf.will_page_break(altura):
+            pdf.add_page()
+        pdf.set_x(pdf.l_margin)
+        pdf.set_font(font_family, "B", 10.8)
+        pdf.cell(55, altura, label, new_x="RIGHT", new_y="TOP")
+        pdf.set_font(font_family, "B" if destaque else "", 10.8)
+        pdf.multi_cell(0, altura, str(value), new_x="LMARGIN", new_y="NEXT")
+
+    add_info_line("Tutor(a):", dados["nome_dono"])
+    add_info_line("Dog(s):", dados["nomes_caes"])
     add_info_line("Check-in:", f"{dados['data_entrada']} às {dados['horario_entrada'].replace(':', 'H')}")
     add_info_line("Check-out:", f"{dados['data_saida']} às {dados['horario_saida'].replace(':', 'H')}")
-    add_info_line("Diárias:", str(dados['diarias_cobradas']))
-    add_info_line("Preço Diária:", formatar_moeda(dados['valor_diaria']))
+    add_info_line("Diárias:", str(dados["diarias_cobradas"]))
+    add_info_line("Preço Diária:", formatar_moeda(dados["valor_diaria"]))
     add_info_line("Modalidade:", dados["modalidade"].replace("–", "-"))
     if dados.get("desconto", 0) > 0 or dados.get("desconto_negociado", 0) > 0:
         add_info_line("Subtotal Hotel:", formatar_moeda(dados["valor_bruto"]))
@@ -281,18 +306,25 @@ def gerar_proposta_pdf(dados):
             add_info_line("Desconto Daycare:", "- " + formatar_moeda(dados["desconto"]))
         if dados.get("desconto_negociado", 0) > 0:
             add_info_line("Desconto comercial:", formatar_percentual(dados["percentual_desconto"]) + " (- " + formatar_moeda(dados["desconto_negociado"]) + ")")
-    add_info_line("Valor Total:", formatar_moeda(dados["valor_final"]))
+    add_info_line("Valor Total:", formatar_moeda(dados["valor_final"]), destaque=True)
 
-    if dados.get("observacao"):
-        pdf.ln(8) 
-        pdf.set_font(font_family, 'B', 12)
-        pdf.cell(0, 8, "Observações:", 0, 1)
-        pdf.set_font(font_family, '', 12)
-        pdf.multi_cell(0, 6, dados["observacao"])
+    observacao = str(dados.get("observacao") or "").strip()
+    if observacao:
+        # Não deixe o título isolado no fim de uma página.
+        if pdf.will_page_break(4 + 6 + 4.6):
+            pdf.add_page()
+        pdf.ln(4)
+        pdf.set_x(pdf.l_margin)
+        pdf.set_font(font_family, "B", 10.8)
+        pdf.cell(0, 6, "Observações:", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font(font_family, "", 10.5)
+        # Quebra linhas automaticamente; toda página continua dentro das margens.
+        pdf.multi_cell(0, 4.6, observacao, new_x="LMARGIN", new_y="NEXT")
 
     buffer = BytesIO()
     pdf.output(buffer)
     return buffer.getvalue()
+
 
 # --- INTERFACE DO USUÁRIO (STREAMLIT) ---
 df_precos, df_mensal, df_fidelidade = fetch_all_data_from_gsheet()
