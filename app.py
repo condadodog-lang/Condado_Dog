@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime, time, timedelta
 import math
+from decimal import Decimal, ROUND_HALF_UP
 import gspread
 from google.oauth2.service_account import Credentials
 from fpdf import FPDF
@@ -138,48 +139,64 @@ def calcular_diarias_com_tolerancia(total_horas):
     elif 12 < horas_residuais <= 18: return dias_inteiros + 0.75
     else: return dias_inteiros + 1.0
 
-def calcular_orcamento_base(df, num_caes, entrada_dt, saida_dt, alta_temporada):
-    if df.empty or num_caes <= 0: return None, None, None
+TARIFA_ULTIMAS_VAGAS = 150.0
+
+
+def arredondar_moeda(valor):
+    return float(Decimal(str(valor)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def formatar_moeda(valor):
+    return "R$ " + f"{valor:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def formatar_percentual(valor):
+    return f"{valor:.2f}".rstrip("0").rstrip(".").replace(".", ",") + "%"
+
+
+def calcular_orcamento_base(df, num_caes, entrada_dt, saida_dt, alta_temporada, ultimas_vagas=False):
+    if num_caes <= 0 or (df.empty and not ultimas_vagas):
+        return None, None, None
     if saida_dt <= entrada_dt:
         st.warning("A data e hora de saída devem ser posteriores à data e hora de entrada.")
         return None, None, None
-    
-    duracao = saida_dt - entrada_dt
-    total_horas = duracao.total_seconds() / 3600
-    
+
+    total_horas = (saida_dt - entrada_dt).total_seconds() / 3600
     qtd_diarias_cobradas = calcular_diarias_com_tolerancia(total_horas)
-    
-    # Para busca de preço, consideramos o número inteiro de dias (mínimo 1)
-    dias_para_lookup = int(math.floor(qtd_diarias_cobradas))
-    if dias_para_lookup == 0: dias_para_lookup = 1
-    
-    coluna_preco = 'Alta temporada' if alta_temporada else 'Valor da Diária'
 
-    # Valor da diária base (1 dia) para cálculos de frações
-    preco_row_base = df[df['Quantidade de Diárias'] == 1]
-    valor_diaria_base = preco_row_base.iloc[0][coluna_preco] if not preco_row_base.empty else df.sort_values('Quantidade de Diárias').iloc[0][coluna_preco]
-    
-    # Busca o valor da diária conforme o pacote (quantidade de dias)
-    if dias_para_lookup > df['Quantidade de Diárias'].max():
-        valor_diaria_pacote = df.sort_values('Quantidade de Diárias', ascending=False).iloc[0][coluna_preco]
+    # As três modalidades usam uma tarifa fixa por cão, sem escala por duração.
+    if ultimas_vagas:
+        valor_diaria = TARIFA_ULTIMAS_VAGAS
     else:
-        preco_row = df[df['Quantidade de Diárias'] == dias_para_lookup]
-        if not preco_row.empty:
-            valor_diaria_pacote = preco_row.iloc[0][coluna_preco]
-        else:
-            preco_row = df[df['Quantidade de Diárias'] <= dias_para_lookup].sort_values('Quantidade de Diárias', ascending=False).iloc[0]
-            valor_diaria_pacote = preco_row[coluna_preco]
+        coluna_preco = 'Alta temporada' if alta_temporada else 'Valor da Diária'
+        preco_row_base = df[df['Quantidade de Diárias'] == 1]
+        if preco_row_base.empty:
+            st.error("Cadastre a tarifa de uma diária na planilha Diária.")
+            return None, None, None
+        valor_diaria = float(preco_row_base.iloc[0][coluna_preco])
+        if not math.isfinite(valor_diaria) or valor_diaria <= 0:
+            st.error("A tarifa de uma diária precisa ser um valor positivo.")
+            return None, None, None
 
-    dias_inteiros = math.floor(qtd_diarias_cobradas)
-    fracao_diaria = qtd_diarias_cobradas - dias_inteiros
-    
-    # Cálculo Final
-    custo_dias_inteiros = dias_inteiros * valor_diaria_pacote
-    custo_fracao = fracao_diaria * valor_diaria_base
-    
-    valor_total = num_caes * (custo_dias_inteiros + custo_fracao)
-    
-    return qtd_diarias_cobradas, valor_diaria_pacote, valor_total
+    # A mesma tarifa se aplica às frações cobradas; não há desconto progressivo.
+    valor_total = arredondar_moeda(
+        Decimal(str(qtd_diarias_cobradas)) * Decimal(str(valor_diaria)) * num_caes
+    )
+    return qtd_diarias_cobradas, valor_diaria, valor_total
+
+
+def calcular_descontos_finais(valor_bruto, desconto_daycare, percentual):
+    # Desconto comercial incide apenas sobre o saldo após o abatimento da creche.
+    if not math.isfinite(percentual) or percentual < 0 or percentual > 100:
+        raise ValueError("O desconto negociado deve estar entre 0% e 100%.")
+    desconto_daycare = arredondar_moeda(max(0.0, min(desconto_daycare, valor_bruto)))
+    subtotal = arredondar_moeda(Decimal(str(valor_bruto)) - Decimal(str(desconto_daycare)))
+    desconto_negociado = arredondar_moeda(
+        Decimal(str(subtotal)) * Decimal(str(percentual)) / Decimal("100")
+    )
+    valor_final = arredondar_moeda(Decimal(str(subtotal)) - Decimal(str(desconto_negociado)))
+    return desconto_daycare, subtotal, desconto_negociado, valor_final
+
 
 def contar_dias_da_semana_no_mes(ano, mes, dia_da_semana):
     matriz_mes = calendar.monthcalendar(ano, mes)
@@ -223,6 +240,22 @@ def calcular_desconto_mensalista(entrada_dt, saida_dt, dias_plano_daycare, df_pl
         
     desconto_total = dias_coincidentes * valor_diario_proporcional * num_caes
     return desconto_total, dias_coincidentes
+
+def calcular_desconto_ultimas_vagas(entrada_dt, saida_dt, dias_plano_daycare, valor_mensal_total, valor_bruto):
+    # Mesmo critério de quatro semanas da versão de produção: descontar os
+    # dias do plano coincidentes com a estadia, limitado ao valor mensal pago.
+    if not dias_plano_daycare or valor_mensal_total <= 0 or valor_bruto <= 0:
+        return 0.0, 0
+    dias_plano = set(dias_plano_daycare)
+    dias_coincidentes = 0
+    data_atual = entrada_dt.date()
+    while data_atual <= saida_dt.date():
+        if data_atual.weekday() in dias_plano:
+            dias_coincidentes += 1
+        data_atual += timedelta(days=1)
+    desconto = dias_coincidentes * valor_mensal_total / (4 * len(dias_plano))
+    return round(min(desconto, valor_mensal_total, valor_bruto), 2), dias_coincidentes
+
 
 def formatar_diarias_fracao(dias):
     inteiro = int(dias)
@@ -270,8 +303,15 @@ def gerar_proposta_pdf(dados):
     add_info_line("Check-in:", f"{dados['data_entrada']} às {dados['horario_entrada'].replace(':', 'H')}")
     add_info_line("Check-out:", f"{dados['data_saida']} às {dados['horario_saida'].replace(':', 'H')}")
     add_info_line("Diárias:", str(dados['diarias_cobradas']))
-    add_info_line("Preço Diária:", f"R$ {dados['valor_diaria']:.2f}".replace('.', ','))
-    add_info_line("Valor Total:", f"R$ {dados['valor_final']:.2f}".replace('.', ',')) 
+    add_info_line("Preço Diária:", formatar_moeda(dados['valor_diaria']))
+    add_info_line("Modalidade:", dados["modalidade"].replace("–", "-"))
+    if dados.get("desconto", 0) > 0 or dados.get("desconto_negociado", 0) > 0:
+        add_info_line("Subtotal Hotel:", formatar_moeda(dados["valor_bruto"]))
+        if dados.get("desconto", 0) > 0:
+            add_info_line("Desconto Daycare:", "- " + formatar_moeda(dados["desconto"]))
+        if dados.get("desconto_negociado", 0) > 0:
+            add_info_line("Desconto comercial:", formatar_percentual(dados["percentual_desconto"]) + " (- " + formatar_moeda(dados["desconto_negociado"]) + ")")
+    add_info_line("Valor Total:", formatar_moeda(dados["valor_final"]))
 
     if dados.get("observacao"):
         pdf.ln(8) 
@@ -317,7 +357,28 @@ with st.container(border=True):
         for i, (dia, valor) in enumerate(dias_map.items()):
             if dias_semana_cols[i].checkbox(dia, key=f"dia_{dia}"):
                 dias_plano_daycare.append(valor)
-    alta_temporada = st.checkbox("É Alta Temporada? (Feriados, Dezembro, Janeiro e Julho)") 
+    modalidade = st.radio(
+        "Modalidade de hospedagem",
+        ["Temporada normal", "Alta temporada", "Alta temporada – últimas vagas"],
+        key="modalidade_hospedagem"
+    )
+    alta_temporada = modalidade == "Alta temporada"
+    ultimas_vagas = modalidade == "Alta temporada – últimas vagas"
+    valor_pago_mensal = 0.0
+    if ultimas_vagas:
+        st.info("R$ 150,00 por diária, por cão, sem desconto progressivo.")
+        if tipo_cliente == "Cliente Mensal Fidelizado" and dias_plano_daycare:
+            valor_padrao = 0.0
+            if not df_fidelidade.empty:
+                plano = df_fidelidade[df_fidelidade["Vezes por semana"] == len(dias_plano_daycare)]
+                if not plano.empty and pd.notna(plano.iloc[0]["Valor"]):
+                    valor_padrao = max(0.0, float(plano.iloc[0]["Valor"]) * st.session_state.num_caes)
+            valor_pago_mensal = st.number_input(
+                "Valor mensal efetivamente pago pela creche (total dos cães deste orçamento)",
+                min_value=0.0, value=valor_padrao, step=0.01, format="%.2f",
+                key=f"mensalidade_ultimas_vagas_{len(dias_plano_daycare)}_{st.session_state.num_caes}",
+                help="Valor padrão do plano fidelizado para a frequência selecionada; ajuste se o pagamento real for diferente."
+            )
 
     with st.form("orcamento_form"):
         st.markdown("---")
@@ -336,6 +397,12 @@ with st.container(border=True):
             data_saida = st.date_input("Data de Saída", format="DD/MM/YYYY")
             horario_saida = st.time_input("Horário de Saída", value=time(12, 0))
         
+        st.subheader("Desconto comercial")
+        percentual_desconto = st.number_input(
+            "Desconto negociado (%)", min_value=0.0, max_value=100.0,
+            value=0.0, step=0.5, format="%.2f",
+            help="Opcional. Aplica-se ao saldo da hospedagem após eventual abatimento da creche. Deixe 0 para não conceder desconto."
+        )
         observacao = st.text_area("Observações", placeholder="Digite aqui alguma observação...")
         
         st.markdown("<br>", unsafe_allow_html=True)
@@ -343,8 +410,10 @@ with st.container(border=True):
 
 # --- EXIBIÇÃO DO RESULTADO ---
 if submitted:
-    if df_precos.empty:
+    if df_precos.empty and not ultimas_vagas:
         st.error("Falha ao carregar dados. Verifique a planilha.")
+    elif ultimas_vagas and tipo_cliente == "Cliente Mensal Fidelizado" and (not dias_plano_daycare or valor_pago_mensal <= 0):
+        st.warning("Selecione os dias do plano de creche e informe o valor mensal efetivamente pago.")
     elif not nome_dono.strip() or not all(nome.strip() for nome in nomes_caes):
         st.warning("Por favor, preencha o nome do responsável e de todos os cães.")
     else:
@@ -353,30 +422,40 @@ if submitted:
             saida_datetime = datetime.combine(data_saida, horario_saida)
             
             resultado_base = calcular_orcamento_base(
-                df_precos, st.session_state.num_caes, entrada_datetime, saida_datetime, alta_temporada
+                df_precos, st.session_state.num_caes, entrada_datetime, saida_datetime, alta_temporada, ultimas_vagas
             )
             
-            if resultado_base:
+            if resultado_base[0] is not None:
                 qtd_diarias, valor_diaria, valor_total_base = resultado_base
                 desconto = 0
                 dias_coincidentes = 0
 
-                if st.session_state.tipo_cliente == "Cliente Mensal":
+                if ultimas_vagas:
+                    # A tarifa especial só admite abatimento de creche para fidelizados.
+                    if tipo_cliente == "Cliente Mensal Fidelizado":
+                        desconto, dias_coincidentes = calcular_desconto_ultimas_vagas(entrada_datetime, saida_datetime, dias_plano_daycare, valor_pago_mensal, valor_total_base)
+                elif tipo_cliente == "Cliente Mensal":
                     desconto, dias_coincidentes = calcular_desconto_mensalista(entrada_datetime, saida_datetime, dias_plano_daycare, df_mensal, st.session_state.num_caes)
-                elif st.session_state.tipo_cliente == "Cliente Mensal Fidelizado":
+                elif tipo_cliente == "Cliente Mensal Fidelizado":
                     desconto, dias_coincidentes = calcular_desconto_mensalista(entrada_datetime, saida_datetime, dias_plano_daycare, df_fidelidade, st.session_state.num_caes)
 
-                valor_final = valor_total_base - desconto
+                desconto, subtotal_apos_creche, desconto_negociado, valor_final = calcular_descontos_finais(
+                    valor_total_base, desconto, percentual_desconto
+                )
+                desconto_total = arredondar_moeda(Decimal(str(desconto)) + Decimal(str(desconto_negociado)))
                 
                 st.markdown("---")
                 st.subheader("💰 Orçamento Estimado")
                 st.success(f"Orçamento para **{nome_dono}** gerado com sucesso!")
                 
                 diarias_formatadas = formatar_diarias_fracao(qtd_diarias)
-                valor_diaria_formatado = f"R$ {valor_diaria:,.2f}"
-                valor_bruto_formatado = f"R$ {valor_total_base:,.2f}"
-                desconto_formatado = f"- R$ {desconto:,.2f}"
-                valor_final_formatado = f"R$ {valor_final:,.2f}"
+                valor_diaria_formatado = formatar_moeda(valor_diaria)
+                valor_bruto_formatado = formatar_moeda(valor_total_base)
+                desconto_formatado = "- " + formatar_moeda(desconto)
+                subtotal_formatado = formatar_moeda(subtotal_apos_creche)
+                desconto_negociado_formatado = "- " + formatar_moeda(desconto_negociado)
+                percentual_formatado = formatar_percentual(percentual_desconto)
+                valor_final_formatado = formatar_moeda(valor_final)
                 help_text = f"Desconto para {dias_coincidentes} dia(s) do plano." if dias_coincidentes > 0 else "Nenhum dia do plano coincidiu."
 
                 st.markdown(f"""
@@ -396,6 +475,14 @@ if submitted:
                         <div class="metric-box" title="{help_text}">
                             <div class="metric-label">Desconto Daycare</div>
                             <div class="metric-value green">{desconto_formatado}</div>
+                        </div>
+                        <div class="metric-box">
+                            <div class="metric-label">Subtotal após creche</div>
+                            <div class="metric-value">{subtotal_formatado}</div>
+                        </div>
+                        <div class="metric-box">
+                            <div class="metric-label">Desconto comercial ({percentual_formatado})</div>
+                            <div class="metric-value green">{desconto_negociado_formatado}</div>
                         </div>
                     </div>
                     <div class="final-value-box">
@@ -419,10 +506,10 @@ if submitted:
                     saida_datetime.strftime("%d/%m/%Y"),   
                     saida_datetime.strftime("%H:%M"),     
                     st.session_state.tipo_cliente,
-                    "Alta" if alta_temporada else "Normal",
+                    "Alta - últimas vagas" if ultimas_vagas else ("Alta" if alta_temporada else "Normal"),
                     f"{qtd_diarias:.2f}".replace('.', ','), 
                     f"{valor_diaria:.2f}".replace('.', ','), 
-                    f"{desconto:.2f}".replace('.', ','),     
+                    f"{desconto_total:.2f}".replace('.', ','),  # Soma dos abatimentos, mesmo campo histórico de desconto
                     f"{valor_final:.2f}".replace('.', ',')      
                 ]
                 salvar_orcamento_gsheet(dados_para_salvar)
@@ -439,6 +526,10 @@ if submitted:
                     "valor_diaria": valor_diaria,
                     "valor_bruto": valor_total_base,
                     "desconto": desconto,
+                    "ultimas_vagas": ultimas_vagas,
+                    "modalidade": modalidade,
+                    "percentual_desconto": percentual_desconto,
+                    "desconto_negociado": desconto_negociado,
                     "dias_coincidentes": dias_coincidentes,
                     "valor_final": valor_final,
                     "observacao": observacao 
