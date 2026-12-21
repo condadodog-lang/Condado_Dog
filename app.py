@@ -9,7 +9,6 @@ from fpdf import FPDF
 from io import BytesIO
 import os
 import pytz # Biblioteca para lidar com fuso-horário
-import calendar # Módulo para o novo cálculo dinâmico
 
 # --- CONFIGURAÇÃO DA PÁGINA E ESTILO CSS ---
 st.set_page_config(
@@ -198,52 +197,21 @@ def calcular_descontos_finais(valor_bruto, desconto_daycare, percentual):
     return desconto_daycare, subtotal, desconto_negociado, valor_final
 
 
-def contar_dias_da_semana_no_mes(ano, mes, dia_da_semana):
-    matriz_mes = calendar.monthcalendar(ano, mes)
-    contador = 0
-    for semana in matriz_mes:
-        if semana[dia_da_semana] != 0:
-            contador += 1
-    return contador
+def valor_mensal_padrao(df_plano, frequencia, num_caes):
+    """Valor do plano correspondente à frequência semanal, para todos os cães."""
+    if df_plano.empty or frequencia < 1:
+        return 0.0
+    plano = df_plano[df_plano["Vezes por semana"] == frequencia]
+    if plano.empty or pd.isna(plano.iloc[0]["Valor"]):
+        return 0.0
+    valor = float(plano.iloc[0]["Valor"])
+    if not math.isfinite(valor) or valor <= 0:
+        return 0.0
+    return arredondar_moeda(Decimal(str(valor)) * num_caes)
 
-def calcular_desconto_mensalista(entrada_dt, saida_dt, dias_plano_daycare, df_plano, num_caes):
-    if not dias_plano_daycare or df_plano.empty: return 0, 0
-    
-    vezes_por_semana = len(dias_plano_daycare)
-    plano_row = df_plano[df_plano['Vezes por semana'] == vezes_por_semana]
-    
-    if plano_row.empty:
-        st.warning(f"Não foi encontrado um plano para {vezes_por_semana}x por semana na planilha.")
-        return 0, 0
-        
-    valor_mensal = plano_row.iloc[0]['Valor']
-    
-    ano_referencia = entrada_dt.year
-    mes_referencia = entrada_dt.month
-    
-    total_dias_plano_no_mes = 0
-    for dia in dias_plano_daycare:
-        total_dias_plano_no_mes += contar_dias_da_semana_no_mes(ano_referencia, mes_referencia, dia)
-        
-    if total_dias_plano_no_mes > 0:
-        valor_diario_proporcional = valor_mensal / total_dias_plano_no_mes
-    else:
-        valor_diario_proporcional = 0
 
-    dias_coincidentes = 0
-    data_atual = entrada_dt.date()
-    while data_atual <= saida_dt.date():
-        dia_da_semana = data_atual.weekday()
-        if dia_da_semana in dias_plano_daycare:
-            dias_coincidentes += 1
-        data_atual += timedelta(days=1)
-        
-    desconto_total = dias_coincidentes * valor_diario_proporcional * num_caes
-    return desconto_total, dias_coincidentes
-
-def calcular_desconto_ultimas_vagas(entrada_dt, saida_dt, dias_plano_daycare, valor_mensal_total, valor_bruto):
-    # Mesmo critério de quatro semanas da versão de produção: descontar os
-    # dias do plano coincidentes com a estadia, limitado ao valor mensal pago.
+def calcular_desconto_daycare(entrada_dt, saida_dt, dias_plano_daycare, valor_mensal_total, valor_bruto):
+    """Abatimento da creche para mensalistas e fidelizados, em todas as temporadas."""
     if not dias_plano_daycare or valor_mensal_total <= 0 or valor_bruto <= 0:
         return 0.0, 0
     dias_plano = set(dias_plano_daycare)
@@ -253,8 +221,10 @@ def calcular_desconto_ultimas_vagas(entrada_dt, saida_dt, dias_plano_daycare, va
         if data_atual.weekday() in dias_plano:
             dias_coincidentes += 1
         data_atual += timedelta(days=1)
-    desconto = dias_coincidentes * valor_mensal_total / (4 * len(dias_plano))
-    return round(min(desconto, valor_mensal_total, valor_bruto), 2), dias_coincidentes
+    # Base de quatro semanas, igual à versão usada em produção.
+    # O abatimento não excede a mensalidade informada nem o valor bruto do hotel.
+    desconto = Decimal(str(valor_mensal_total)) * dias_coincidentes / (4 * len(dias_plano))
+    return arredondar_moeda(min(desconto, Decimal(str(valor_mensal_total)), Decimal(str(valor_bruto)))), dias_coincidentes
 
 
 def formatar_diarias_fracao(dias):
@@ -365,20 +335,18 @@ with st.container(border=True):
     alta_temporada = modalidade == "Alta temporada"
     ultimas_vagas = modalidade == "Alta temporada – últimas vagas"
     valor_pago_mensal = 0.0
+    cliente_daycare = tipo_cliente in ("Cliente Mensal", "Cliente Mensal Fidelizado")
     if ultimas_vagas:
         st.info("R$ 150,00 por diária, por cão, sem desconto progressivo.")
-        if tipo_cliente == "Cliente Mensal Fidelizado" and dias_plano_daycare:
-            valor_padrao = 0.0
-            if not df_fidelidade.empty:
-                plano = df_fidelidade[df_fidelidade["Vezes por semana"] == len(dias_plano_daycare)]
-                if not plano.empty and pd.notna(plano.iloc[0]["Valor"]):
-                    valor_padrao = max(0.0, float(plano.iloc[0]["Valor"]) * st.session_state.num_caes)
-            valor_pago_mensal = st.number_input(
-                "Valor mensal efetivamente pago pela creche (total dos cães deste orçamento)",
-                min_value=0.0, value=valor_padrao, step=0.01, format="%.2f",
-                key=f"mensalidade_ultimas_vagas_{len(dias_plano_daycare)}_{st.session_state.num_caes}",
-                help="Valor padrão do plano fidelizado para a frequência selecionada; ajuste se o pagamento real for diferente."
-            )
+    if cliente_daycare and dias_plano_daycare:
+        df_plano = df_fidelidade if tipo_cliente == "Cliente Mensal Fidelizado" else df_mensal
+        valor_padrao = valor_mensal_padrao(df_plano, len(dias_plano_daycare), st.session_state.num_caes)
+        valor_pago_mensal = st.number_input(
+            "Valor mensal efetivamente pago pela creche (total dos cães deste orçamento)",
+            min_value=0.0, value=valor_padrao, step=0.01, format="%.2f",
+            key=f"mensalidade_daycare_{tipo_cliente}_{len(dias_plano_daycare)}_{st.session_state.num_caes}",
+            help="Valor padrão do plano selecionado; ajuste se o pagamento real for diferente. O abatimento aplica-se a qualquer modalidade de hospedagem."
+        )
 
     with st.form("orcamento_form"):
         st.markdown("---")
@@ -412,7 +380,7 @@ with st.container(border=True):
 if submitted:
     if df_precos.empty and not ultimas_vagas:
         st.error("Falha ao carregar dados. Verifique a planilha.")
-    elif ultimas_vagas and tipo_cliente == "Cliente Mensal Fidelizado" and (not dias_plano_daycare or valor_pago_mensal <= 0):
+    elif cliente_daycare and (not dias_plano_daycare or valor_pago_mensal <= 0):
         st.warning("Selecione os dias do plano de creche e informe o valor mensal efetivamente pago.")
     elif not nome_dono.strip() or not all(nome.strip() for nome in nomes_caes):
         st.warning("Por favor, preencha o nome do responsável e de todos os cães.")
@@ -430,14 +398,11 @@ if submitted:
                 desconto = 0
                 dias_coincidentes = 0
 
-                if ultimas_vagas:
-                    # A tarifa especial só admite abatimento de creche para fidelizados.
-                    if tipo_cliente == "Cliente Mensal Fidelizado":
-                        desconto, dias_coincidentes = calcular_desconto_ultimas_vagas(entrada_datetime, saida_datetime, dias_plano_daycare, valor_pago_mensal, valor_total_base)
-                elif tipo_cliente == "Cliente Mensal":
-                    desconto, dias_coincidentes = calcular_desconto_mensalista(entrada_datetime, saida_datetime, dias_plano_daycare, df_mensal, st.session_state.num_caes)
-                elif tipo_cliente == "Cliente Mensal Fidelizado":
-                    desconto, dias_coincidentes = calcular_desconto_mensalista(entrada_datetime, saida_datetime, dias_plano_daycare, df_fidelidade, st.session_state.num_caes)
+                # O tipo de tarifa não interfere no direito ao abatimento da creche.
+                if cliente_daycare:
+                    desconto, dias_coincidentes = calcular_desconto_daycare(
+                        entrada_datetime, saida_datetime, dias_plano_daycare, valor_pago_mensal, valor_total_base
+                    )
 
                 desconto, subtotal_apos_creche, desconto_negociado, valor_final = calcular_descontos_finais(
                     valor_total_base, desconto, percentual_desconto
@@ -456,7 +421,7 @@ if submitted:
                 desconto_negociado_formatado = "- " + formatar_moeda(desconto_negociado)
                 percentual_formatado = formatar_percentual(percentual_desconto)
                 valor_final_formatado = formatar_moeda(valor_final)
-                help_text = f"Desconto para {dias_coincidentes} dia(s) do plano." if dias_coincidentes > 0 else "Nenhum dia do plano coincidiu."
+                help_text = f"Abatimento de {dias_coincidentes} dia(s) do plano (base de quatro semanas)." if dias_coincidentes > 0 else ("Nenhum dia do plano coincidiu." if cliente_daycare else "Cliente avulso: não se aplica.")
 
                 st.markdown(f"""
                     <div class="results-grid">
