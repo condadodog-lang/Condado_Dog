@@ -372,13 +372,52 @@ with st.container(border=True):
         st.info("R$ 150,00 por diária, por cão, sem desconto progressivo.")
     if cliente_daycare and dias_plano_daycare:
         df_plano = df_fidelidade if tipo_cliente == "Cliente Mensal Fidelizado" else df_mensal
-        valor_padrao = valor_mensal_padrao(df_plano, len(dias_plano_daycare), st.session_state.num_caes)
-        valor_pago_mensal = st.number_input(
-            "Valor mensal efetivamente pago pela creche (total dos cães deste orçamento)",
-            min_value=0.0, value=valor_padrao, step=0.01, format="%.2f",
-            key=f"mensalidade_daycare_{tipo_cliente}_{len(dias_plano_daycare)}_{st.session_state.num_caes}",
-            help="Valor padrão do plano selecionado; ajuste se o pagamento real for diferente. O abatimento aplica-se a qualquer modalidade de hospedagem."
+        frequencia_plano = len(dias_plano_daycare)
+        valor_padrao = valor_mensal_padrao(df_plano, frequencia_plano, st.session_state.num_caes)
+
+        # Reinicie o ajuste comercial da mensalidade ao trocar o tutor, o
+        # tipo de cliente, os dias do plano, a quantidade de cães ou a tabela.
+        contexto_plano = (
+            nome_dono.strip(), tipo_cliente, tuple(dias_plano_daycare),
+            st.session_state.num_caes, valor_padrao
         )
+        if st.session_state.get("contexto_plano_daycare") != contexto_plano:
+            st.session_state["contexto_plano_daycare"] = contexto_plano
+            st.session_state["versao_plano_daycare"] = st.session_state.get("versao_plano_daycare", 0) + 1
+        versao_plano = st.session_state["versao_plano_daycare"]
+
+        if valor_padrao > 0:
+            st.caption(
+                f"Plano automático: {frequencia_plano}x por semana — "
+                f"{formatar_moeda(valor_padrao)} por mês (total dos cães)."
+            )
+        else:
+            st.warning("Valor do plano não encontrado na tabela de preços. Verifique a planilha ou informe a mensalidade personalizada.")
+
+        usar_mensalidade_personalizada = st.checkbox(
+            "Usar mensalidade personalizada",
+            key=f"daycare_personalizado_{versao_plano}",
+            help="Marque apenas para contratos com valor diferente da tabela, inclusive planos de vários cães."
+        )
+        if usar_mensalidade_personalizada:
+            valor_pago_mensal = st.number_input(
+                "Valor mensal efetivamente pago (total de todos os cães)",
+                min_value=0.0, value=valor_padrao, step=0.01, format="%.2f",
+                key=f"daycare_valor_personalizado_{versao_plano}",
+                help="Informe o valor total mensal do daycare para os cães deste orçamento."
+            )
+        else:
+            valor_pago_mensal = valor_padrao
+
+        if valor_pago_mensal > 0:
+            valor_daycare_por_dia = arredondar_moeda(Decimal(str(valor_pago_mensal)) / (4 * frequencia_plano))
+            st.info(
+                f"Mensalidade considerada: {formatar_moeda(valor_pago_mensal)} | "
+                f"Abatimento por dia coincidente: {formatar_moeda(valor_daycare_por_dia)}"
+                + (" (total dos cães)" if st.session_state.num_caes > 1 else "")
+            )
+    else:
+        st.session_state.pop("contexto_plano_daycare", None)
 
     with st.form("orcamento_form"):
         st.markdown("---")
@@ -412,8 +451,10 @@ with st.container(border=True):
 if submitted:
     if df_precos.empty and not ultimas_vagas:
         st.error("Falha ao carregar dados. Verifique a planilha.")
-    elif cliente_daycare and (not dias_plano_daycare or valor_pago_mensal <= 0):
-        st.warning("Selecione os dias do plano de creche e informe o valor mensal efetivamente pago.")
+    elif cliente_daycare and not dias_plano_daycare:
+        st.warning("Selecione os dias da semana do plano de creche.")
+    elif cliente_daycare and valor_pago_mensal <= 0:
+        st.error("O valor do plano de creche precisa ser positivo. Verifique a tabela de preços ou informe a mensalidade personalizada.")
     elif not nome_dono.strip() or not all(nome.strip() for nome in nomes_caes):
         st.warning("Por favor, preencha o nome do responsável e de todos os cães.")
     else:
