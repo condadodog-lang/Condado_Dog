@@ -116,27 +116,30 @@ def salvar_orcamento_gsheet(dados_orcamento):
 
 # --- LÓGICAS DE CÁLCULO ---
 
-def calcular_diarias_com_tolerancia(total_horas):
-    """
-    Calcula a quantidade de diárias com base nas horas totais.
-    AJUSTE: Se a estadia for menor que 24h, retorna sempre 1.0 (uma diária cheia).
-    """
-    if total_horas <= 0: return 0.0
-    
-    # Se durar menos que 24 horas, cobra 1 diária cheia obrigatoriamente
-    if total_horas < 24:
-        return 1.0
-    
-    dias_inteiros = math.floor(total_horas / 24)
-    horas_residuais = total_horas % 24
-    
-    # Lógica de tolerância para o que exceder os dias inteiros
-    if horas_residuais == 0: return float(dias_inteiros)
-    if horas_residuais <= 2: return float(dias_inteiros) # Tolerância de 2h
-    if 2 < horas_residuais <= 6: return dias_inteiros + 0.25
-    elif 6 < horas_residuais <= 12: return dias_inteiros + 0.50
-    elif 12 < horas_residuais <= 18: return dias_inteiros + 0.75
-    else: return dias_inteiros + 1.0
+def calcular_diarias_por_janela(entrada_dt, saida_dt):
+    """Diária de referência das 07h às 07h, com cobrança pela janela de saída."""
+    if saida_dt <= entrada_dt:
+        return 0.0
+
+    # O check-in inicia a diária do próprio dia, independentemente do
+    # horário de entrada dentro das janelas de funcionamento.
+    dias_inteiros = (saida_dt.date() - entrada_dt.date()).days
+    horario_saida = saida_dt.time()
+
+    # Domingos têm apenas a janela de saída de 13h a 14h, com meia diária.
+    # A data de domingo recebe sempre o acréscimo de meia diária; horários
+    # fora da janela devem ser conferidos pelo atendente.
+    if saida_dt.weekday() == 6:
+        adicional = 0.5
+    elif horario_saida <= time(9, 0):
+        adicional = 0.0
+    elif horario_saida <= time(14, 0):
+        adicional = 0.5
+    else:
+        adicional = 1.0
+
+    # Preserve a cobrança mínima de uma diária para hospedagem no mesmo dia.
+    return max(1.0, dias_inteiros + adicional)
 
 TARIFA_ULTIMAS_VAGAS = 150.0
 
@@ -160,8 +163,7 @@ def calcular_orcamento_base(df, num_caes, entrada_dt, saida_dt, alta_temporada, 
         st.warning("A data e hora de saída devem ser posteriores à data e hora de entrada.")
         return None, None, None
 
-    total_horas = (saida_dt - entrada_dt).total_seconds() / 3600
-    qtd_diarias_cobradas = calcular_diarias_com_tolerancia(total_horas)
+    qtd_diarias_cobradas = calcular_diarias_por_janela(entrada_dt, saida_dt)
 
     # As três modalidades usam uma tarifa fixa por cão, sem escala por duração.
     if ultimas_vagas:
@@ -434,7 +436,10 @@ with st.container(border=True):
             horario_entrada = st.time_input("Horário de Entrada", value=time(14, 0))
         with col4:
             data_saida = st.date_input("Data de Saída", format="DD/MM/YYYY")
-            horario_saida = st.time_input("Horário de Saída", value=time(12, 0))
+            horario_saida = st.time_input(
+                "Horário de Saída", value=time(9, 0),
+                help="Diária das 07h às 07h: saída até 09h sem adicional, até 14h meia diária, após 14h uma diária. Domingo: saída das 13h às 14h, com meia diária."
+            )
         
         st.subheader("Desconto comercial")
         percentual_desconto = st.number_input(
@@ -461,6 +466,8 @@ if submitted:
         with st.spinner("Calculando..."):
             entrada_datetime = datetime.combine(data_entrada, horario_entrada)
             saida_datetime = datetime.combine(data_saida, horario_saida)
+            if data_saida.weekday() == 6 and not (time(13, 0) <= horario_saida <= time(14, 0)):
+                st.warning("Aos domingos, a saída é das 13h às 14h, com meia diária. Confira o horário antes de enviar a proposta.")
             
             resultado_base = calcular_orcamento_base(
                 df_precos, st.session_state.num_caes, entrada_datetime, saida_datetime, alta_temporada, ultimas_vagas
